@@ -512,7 +512,7 @@ def _ok(call_id: str, name: str, data: dict, description: str, undo: dict | None
     return ToolResult(
         call_id=call_id,
         name=name,
-        result_text=json.dumps(data, ensure_ascii=False, default=str),
+        result_text=json.dumps(data, ensure_ascii=False, default=str, separators=(",", ":")),
         action_description=description,
         undo_payload=undo,
         success=True,
@@ -1405,8 +1405,7 @@ async def _exec_get_top(
     return _ok(
         call.call_id, call.name,
         {"mode": mode_str, "period": period_str, "top": top,
-         "chat_total_messages": None, "scope": "returned_top_only",
-         "note": "Сумма сообщений показанных участников не равна всему трафику чата. Без общего числа сообщений нельзя вычислять долю от всего чата."},
+         "chat_total_messages": None, "scope": "returned_top_only"},
         f"Топ {mode_str} за {period_str} ({len(top)} мест)",
     )
 

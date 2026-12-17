@@ -550,3 +550,41 @@ async def test_summary_final_photo_can_complete_across_delivery_deadline(context
     repo.mark_daily_summary_run_send_failed.assert_not_awaited()
     # The clock crossed the cutoff only after the final confirmed send.
     assert clock[0] > due + timedelta(minutes=90)
+
+
+@pytest.mark.parametrize(("failure", "status"), [(TimeoutError(), 504), (ValueError("слишком широко"), 422)])
+async def test_renderer_returns_actionable_failure(monkeypatch, failure, status):
+    import httpx
+    from selara.infrastructure.llm import artifact_worker
+
+    monkeypatch.setattr(artifact_worker, "render_static_pages", AsyncMock(side_effect=failure))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=artifact_worker.app),
+                                 base_url="http://worker") as client:
+        response = await client.post("/render", json={"pages": ["<p>Тест</p>"]})
+    assert response.status_code == status
+    assert response.json()["detail"].strip().rstrip(":") == response.json()["detail"]
+
+
+async def test_two_page_artifact_through_worker_and_delivery(context, monkeypatch):
+    import httpx
+    from selara.infrastructure.llm import artifact_tools, artifact_worker
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(artifact_tools.httpx, "AsyncClient", lambda **kwargs: client_type(
+        transport=httpx.ASGITransport(app=artifact_worker.app), **kwargs))
+    await read_skill(call("read_skill", name="artifacts"), artifact_context=context)
+    pages = [
+        "<h1>Жизнь звезды</h1><p>Облако газа → протозвезда → звезда</p>",
+        "<h1>Звёзды разной массы</h1><table><tr><th>Масса</th><th>Остаток</th></tr>"
+        "<tr><td>Как у Солнца</td><td>Белый карлик</td></tr></table>",
+    ]
+    made = await create_artifact(call("create_artifact", title="Звёзды", pages=pages), artifact_context=context)
+    assert made.success, made.result_text
+    bot = AsyncMock()
+    bot.send_photo.side_effect = [SimpleNamespace(message_id=i) for i in (101, 102)]
+    sent = await send_artifact(call("send_artifact", artifact_id=context.created_artifacts[0]),
+                               artifact_context=context, bot=bot)
+    assert sent.success and bot.send_photo.await_count == 2
+    for delivered in bot.send_photo.await_args_list:
+        with Image.open(BytesIO(delivered.kwargs["photo"].data)) as image:
+            assert image.format == "PNG" and image.width == 1600
