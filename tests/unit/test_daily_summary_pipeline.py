@@ -461,3 +461,38 @@ async def test_pipeline_stops_before_next_provider_stage_after_claim_loss() -> N
 
     assert ownership_checks == 2
     assert llm_client._structured_index == 1
+
+
+@pytest.mark.asyncio
+async def test_theme_intervals_survive_reordering_and_untrusted_analyst_times():
+    from unittest.mock import AsyncMock
+
+    messages = [_msg(i, 1, minute, "тема") for i, minute in enumerate([1, 2, 650, 651, 1190, 1191], 1)]
+    pairs = [(1, 2), (3, 4), (5, 6), (4, 3), (3, 999)]
+    cards = SegmentTopicCardList(topics=[
+        SegmentTopicCard(title=str(i), blurb="тема", start_message_id=a, end_message_id=b,
+                         participant_display_names=[]) for i, (a, b) in enumerate(pairs)
+    ])
+    merged = MergedThemeList(themes=[
+        MergedTheme(title=str(i), blurb="тема", source_card_indexes=indexes, importance=importance)
+        for i, (indexes, importance) in enumerate([([2], 5), ([1], 4), ([0], 1), ([2, 0], 3), ([3, 4], 2)])
+    ])
+    client = _FakeLlmClient(structured_responses=[
+        SegmentTopicCardList(topics=cards.topics[:1]), SegmentTopicCardList(topics=cards.topics[1:2]),
+        SegmentTopicCardList(topics=cards.topics[2:]), merged,
+    ])
+    analyst = [{"theme_id": i, "title": str(i), "blurb": "тема", "intervals": ["invented"]} for i in reversed(range(5))]
+    client.chat_with_tools = AsyncMock(return_value=LlmCallResult(
+        SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(analyst), tool_calls=[]))]),
+        (_usage(),),
+    ))
+    result = await run_daily_summary_pipeline(
+        llm_client=client, repo=_FakeRepo(messages, _members()), chat_id=-100, chat_title="test",
+        summary_run_id=7, window_from=_WINDOW_FROM, window_to=_WINDOW_TO, style="neutral", persona_enabled=True,
+    )
+    by_id = {theme["theme_id"]: theme["intervals"] for theme in result.topics_json["themes"]}
+    assert by_id[0][0]["start"] == messages[4].sent_at.isoformat()
+    assert by_id[1][0]["start"] == messages[2].sent_at.isoformat()
+    assert by_id[2][0]["start"] == messages[0].sent_at.isoformat()
+    assert by_id[3] == by_id[2] + by_id[0]
+    assert by_id[4] == []

@@ -172,7 +172,7 @@ async def test_stt_api_status_has_no_hidden_sdk_retries(provider_http):
     replies.extend([(500, {"error": {"message": "fixture unavailable"}}, 0)] * 3)
     client = SttClient(SttConfig(api_key="fixture-key", model="whisper-1", base_url=url))
     try:
-        with pytest.raises(SttClientError, match="fixture unavailable"):
+        with pytest.raises(SttClientError, match="Сервис распознавания временно недоступен"):
             await client.transcribe_with_retry(b"fixture-audio", retry_delay=0)
         assert len(requests) == 1
     finally:

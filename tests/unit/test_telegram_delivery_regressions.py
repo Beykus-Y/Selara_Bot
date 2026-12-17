@@ -35,3 +35,58 @@ async def test_delivery_waits_then_edits_without_retranscribing(monkeypatch):
     sleep.assert_awaited_once_with(29)
     assert edit.await_count == 2
     reply.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_exhausted_delivery_stops_before_next_chunk(monkeypatch):
+    flood = TelegramRetryAfter(method=EditMessageText(text="ok"), message="flood", retry_after=1)
+    edit = AsyncMock(side_effect=flood)
+    reply = AsyncMock()
+    sleep = AsyncMock()
+    monkeypatch.setattr("asyncio.sleep", sleep)
+    await voice._deliver_chunks(1, edit, reply, ["one", "two"])
+    assert sleep.await_count == 2
+    assert edit.await_count == 3
+    reply.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_deliveries_share_chat_wait(monkeypatch):
+    import asyncio
+
+    waiting, resume = asyncio.Event(), asyncio.Event()
+
+    async def hold(_seconds):
+        waiting.set()
+        await resume.wait()
+
+    monkeypatch.setattr(asyncio, "sleep", hold)
+    flood = TelegramRetryAfter(method=EditMessageText(text="ok"), message="flood", retry_after=1)
+    first = asyncio.create_task(voice._deliver_chunks(1, AsyncMock(side_effect=[flood, None]), AsyncMock(), ["a"]))
+    await waiting.wait()
+    edit = AsyncMock()
+    second = asyncio.create_task(voice._deliver_chunks(1, edit, AsyncMock(), ["b"]))
+    await voice._deliver_chunks(2, AsyncMock(), AsyncMock(), ["c"])
+    edit.assert_not_awaited()
+    resume.set()
+    await asyncio.gather(first, second)
+    edit.assert_awaited_once_with("b")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason, expected_alerts", [
+    ("not enough rights to send text messages to the chat", 0), ("bad markup", 1),
+])
+async def test_text_restriction_handling(reason, expected_alerts, monkeypatch):
+    from aiogram.methods import SendMessage
+    from selara.presentation.middlewares.error_handler import ErrorHandlerMiddleware
+
+    middleware = ErrorHandlerMiddleware()
+    alert = AsyncMock()
+    monkeypatch.setattr(middleware, "_notify_admin", alert)
+    monkeypatch.setattr(middleware, "_send_fallback_error", AsyncMock())
+    denied = TelegramBadRequest(method=SendMessage(chat_id=1, text="x"), message=reason)
+    handler = AsyncMock(side_effect=denied)
+    await middleware(handler, object(), {})
+    handler.assert_awaited_once()
+    assert alert.await_count == expected_alerts
