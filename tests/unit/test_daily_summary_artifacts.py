@@ -72,3 +72,20 @@ async def test_tool_loop_is_bounded(context, monkeypatch):
     client = SimpleNamespace(chat_with_tools=AsyncMock(return_value=call_result(response(('create_artifact', '{}')))))
     assert await run(client, context, Mock()) is None
     assert client.chat_with_tools.call_count == 7
+
+
+async def test_infographic_receives_chronological_verified_episodes(context):
+    import json
+    client = SimpleNamespace(chat_with_tools=AsyncMock(return_value=call_result(response())))
+    def interval(hour):
+        timestamp = f"2026-10-22T{hour:02d}:00:00+07:00"
+        return {"start": timestamp, "end": timestamp}
+    themes = [
+        {"theme_id": 1, "intervals": [interval(18)], "importance": 5},
+        {"theme_id": 2, "intervals": [interval(9), interval(21)], "importance": 2},
+        {"theme_id": 3, "intervals": [], "importance": 4},
+    ]
+    await create_daily_infographic(client=client, context=context, text="итог", themes=themes,
+        participant_directory=[], record_usages=Mock(), accounting_context=None)
+    payload = json.loads(client.chat_with_tools.call_args.args[0][1]["content"])
+    assert [episode["theme_id"] for episode in payload["timeline"]] == [2, 1, 2]

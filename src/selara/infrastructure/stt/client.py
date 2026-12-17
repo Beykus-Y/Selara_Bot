@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+from time import monotonic
 from dataclasses import dataclass
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
@@ -15,6 +16,7 @@ _MAX_FILE_SIZE = 25 * 1024 * 1024
 _MIN_TEXT_LENGTH = 1
 # Таймаут запроса по умолчанию (секунды)
 _DEFAULT_TIMEOUT = 30.0
+_QUOTA_MESSAGE = "Исчерпан лимит сервиса распознавания. Попробуйте позже."
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +57,7 @@ class SttClient:
     """
 
     def __init__(self, config: SttConfig) -> None:
+        self._quota_until = 0.0
         self._config = config
         self._client = AsyncOpenAI(
             api_key=config.api_key,
@@ -113,6 +116,8 @@ class SttClient:
     async def _transcribe_once(
         self, audio_bytes: bytes, filename: str, *, language: str | None,
     ) -> tuple[str, str]:
+        if monotonic() < self._quota_until:
+            raise SttClientError(_QUOTA_MESSAGE)
         try:
             result = await self._client.audio.transcriptions.create(
                 model=self._config.model,
@@ -125,7 +130,13 @@ class SttClient:
         except APIConnectionError as exc:
             raise SttTransientError("Не удалось подключиться к STT-сервису.") from exc
         except APIStatusError as exc:
-            raise SttClientError(_extract_api_error(exc)) from exc
+            log.warning("STT provider rejected transcription status=%s", exc.status_code)
+            if exc.status_code == 429:
+                delay = exc.response.headers.get("retry-after", "")
+                seconds = int(delay) if delay.isascii() and delay.isdigit() and len(delay) <= 9 else 60
+                self._quota_until = max(self._quota_until, monotonic() + min(86400, max(1, seconds)))
+                raise SttClientError(_QUOTA_MESSAGE) from None
+            raise SttClientError("Сервис распознавания временно недоступен.") from None
 
         text = (getattr(result, "text", "") or "").strip()
         detected_language = (getattr(result, "language", "") or "").strip()
@@ -179,29 +190,3 @@ class SttClient:
                 f"Неподдерживаемый формат аудио: .{ext}. "
                 f"Допустимые форматы: {', '.join(sorted(allowed))}."
             )
-
-
-def _extract_api_error(exc: APIStatusError) -> str:
-    try:
-        body = exc.response.json()
-    except Exception:
-        body = None
-
-    if isinstance(body, dict):
-        error = body.get("error", {})
-        if isinstance(error, dict):
-            msg = error.get("message", "")
-            if msg:
-                return f"STT API: {msg}"
-        message = body.get("message", "")
-        if message:
-            return f"STT API: {message}"
-
-    code = exc.status_code
-    if code == 401:
-        return "STT API: неверный API-ключ."
-    if code == 429:
-        return "STT API: превышен лимит запросов. Попробуйте позже."
-    if code >= 500:
-        return "STT API: внутренняя ошибка сервиса."
-    return f"STT API вернул ошибку: HTTP {code}."

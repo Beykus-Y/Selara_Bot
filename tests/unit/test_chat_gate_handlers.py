@@ -546,3 +546,18 @@ async def test_left_chat_member_handler_uses_clickable_profile_mention(
     sent_text = bot.send_message.await_args.kwargs["text"]
     assert f'<a href="tg://user?id={message.left_chat_member.id}">{expected_label}</a>' in sent_text
     assert bot.send_message.await_args.kwargs["parse_mode"] == "HTML"
+
+
+@pytest.mark.asyncio
+async def test_repeated_unlock_skips_audit_and_state_writes(monkeypatch):
+    message = _moderator_message()
+    repo = SimpleNamespace(upsert_chat_settings=AsyncMock())
+    monkeypatch.setattr(chat_assistant, "_require_moderate_users", AsyncMock(return_value=True))
+    audit = AsyncMock()
+    monkeypatch.setattr(chat_assistant, "log_chat_action", audit)
+    await chat_assistant.manage_chat_gate_command(
+        message, activity_repo=repo, bot=SimpleNamespace(),
+        chat_settings=_BASE_CHAT_SETTINGS, command_key="chat_unlock",
+    )
+    repo.upsert_chat_settings.assert_not_awaited()
+    audit.assert_not_awaited()

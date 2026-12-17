@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+from weakref import WeakValueDictionary
+
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 
 from aiogram import Bot, F, Router
 from aiogram.types import Message
@@ -39,6 +43,37 @@ def _split_transcription(text: str, *, max_len: int = 4000) -> list[str]:
     return chunks
 
 
+_delivery_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+
+
+async def _deliver_chunks(chat_id, edit, reply, chunks: list[str]) -> None:
+    lock = _delivery_locks.setdefault(chat_id, asyncio.Lock())
+    async with lock:
+        for index, chunk in enumerate(chunks):
+            send = edit if index == 0 else reply
+            for attempt in range(3):
+                try:
+                    await send(chunk)
+                    break
+                except TelegramRetryAfter as exc:
+                    if attempt == 2 or exc.retry_after > 120:
+                        log.warning("Voice delivery exhausted chat_id=%s chunk=%s", chat_id, index)
+                        return
+                    await asyncio.sleep(exc.retry_after)
+                except TelegramBadRequest as exc:
+                    if send is edit and "message is not modified" in exc.message.lower():
+                        break
+                    if send is edit and any(reason in exc.message.lower() for reason in (
+                        "message to edit not found", "message can't be edited",
+                    )):
+                        send = reply
+                        continue
+                    raise
+            else:
+                log.warning("Voice delivery incomplete chat_id=%s chunk=%s", chat_id, index)
+                return
+
+
 async def _transcribe_and_reply(
     message: Message, bot: Bot, stt_client: SttClient, settings: Settings,
     *, file_id: str, filename: str, file_size: int | None,
@@ -65,20 +100,17 @@ async def _transcribe_and_reply(
         raw = audio_bytes.read() if hasattr(audio_bytes, "read") else bytes(audio_bytes)
     except Exception as exc:
         log.warning("voice: не удалось скачать файл: %s", exc)
-        await status.edit_text("❌ Не удалось загрузить голосовое сообщение.")
+        await _deliver_chunks(message.chat.id, status.edit_text, message.reply, ["❌ Не удалось загрузить голосовое сообщение."])
         return
 
     try:
         text = await stt_client.transcribe_with_retry(raw, filename=filename)
     except SttClientError as exc:
         log.warning("voice: STT ошибка: %s", exc.message)
-        await status.edit_text(f"❌ Не удалось распознать: {exc.message}")
+        await _deliver_chunks(message.chat.id, status.edit_text, message.reply, [f"❌ Не удалось распознать: {exc.message}"])
         return
 
-    chunks = _split_transcription(text)
-    await status.edit_text(chunks[0])
-    for chunk in chunks[1:]:
-        await message.reply(chunk)
+    await _deliver_chunks(message.chat.id, status.edit_text, message.reply, _split_transcription(text))
 
 
 def _maybe_enqueue_for_daily_summary(

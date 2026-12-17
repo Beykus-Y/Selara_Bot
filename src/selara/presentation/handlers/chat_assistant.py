@@ -723,6 +723,10 @@ async def manage_chat_gate_command(
     else:
         return
 
+    if updated_values == current_values:
+        await message.answer("Настройки чата уже соответствуют команде.")
+        return
+
     current_effective_lock = _effective_chat_lock(chat_settings)
     next_effective_lock = bool(updated_values["chat_write_locked"] or updated_values["antiraid_enabled"])
 

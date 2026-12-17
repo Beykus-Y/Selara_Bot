@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlparse
 
 from aiogram import Bot, F, Router
+from selara.presentation.send_permissions import log_send_restriction, send_restriction
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError
 from aiogram.filters import Command, CommandObject, Filter
 from aiogram.types import (
@@ -502,8 +503,8 @@ async def _resolve_profile_mention(
     return mention
 
 
-def _join_profile_sections(sections: list[str]) -> str:
-    return "\n\n".join(section for section in sections if section.strip())
+def _join_profile_sections(sections: list[str | None]) -> str:
+    return "\n\n".join(section for section in sections if section is not None and section.strip())
 
 
 def _pick_variant(*, values: tuple[str, ...], seed: int) -> str:
@@ -1531,17 +1532,17 @@ async def _send_text_or_photo(
     filename: str,
     reply_markup: InlineKeyboardMarkup | None = None,
 ) -> None:
-    if chart_bytes is not None and len(html_text) <= _CAPTION_LIMIT_SAFE:
-        await message.answer_photo(
-            BufferedInputFile(chart_bytes, filename=filename),
-            caption=html_text,
-            parse_mode="HTML",
-            reply_markup=reply_markup,
-        )
-        return
-
     if chart_bytes is not None:
-        await message.answer_photo(BufferedInputFile(chart_bytes, filename=filename))
+        try:
+            photo = BufferedInputFile(chart_bytes, filename=filename)
+            if len(html_text) <= _CAPTION_LIMIT_SAFE:
+                await message.answer_photo(photo, caption=html_text, parse_mode="HTML", reply_markup=reply_markup)
+                return
+            await message.answer_photo(photo)
+        except TelegramBadRequest as exc:
+            if send_restriction(exc) != "photo":
+                raise
+            log_send_restriction(exc, "photo")
     await message.answer(html_text, parse_mode="HTML", reply_markup=reply_markup)
 
 

@@ -17,6 +17,7 @@ from selara.infrastructure.db.models import AdminRuntimeSettingsModel
 from selara.infrastructure.db.models import OperationalAlertModel
 from selara.infrastructure.db.session import DatabaseFailure, classify_database_failure, describe_session_pool
 from selara.infrastructure.security.redaction import redact_sensitive_text
+from selara.presentation.send_permissions import log_send_restriction, send_restriction
 from selara.presentation.chat_migration import apply_chat_migration, extract_migration_ids_from_exception
 from selara.presentation.middlewares.error_alert_config import configure_error_alerts, get_error_alert_config
 
@@ -201,6 +202,9 @@ class ErrorHandlerMiddleware(BaseMiddleware):
             await self._handle_migrate_error(event=event, data=data, exc=exc, source="handler")
             return None
         except TelegramBadRequest as exc:
+            if restriction := send_restriction(exc):
+                log_send_restriction(exc, restriction)
+                return None
             if _is_stale_callback_query_error(exc):
                 logger.info("Skipped stale callback query response", extra={"event_type": type(event).__name__})
                 return None
