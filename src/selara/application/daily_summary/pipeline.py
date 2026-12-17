@@ -31,7 +31,7 @@ from selara.application.daily_summary.sanitize import (
 )
 from selara.application.daily_summary.schemas import MergedThemeList, SegmentTopicCard, SegmentTopicCardList
 from selara.application.daily_summary.segmentation import SegmentableMessage, segment_messages
-from selara.application.daily_summary.stats import TopicCardRange, compute_episode_count
+from selara.application.daily_summary.stats import TopicCardRange, episode_intervals
 from selara.application.daily_summary.tool_limits import ToolScope
 from selara.domain.glossary import GlossaryEntry, select_glossary_context
 from selara.infrastructure.llm.client import LlmAccountingContext, LlmCallUsage, LlmClientError
@@ -317,6 +317,7 @@ async def run_daily_summary_pipeline(
 
     segmenter_prompt = load_segmenter_prompt()
     all_cards: list[SegmentTopicCard] = []
+    verified_ranges: dict[int, TopicCardRange] = {}
     for segment in segments:
         segment_full_messages = [message_by_id[m.message_id] for m in segment.messages if m.message_id in message_by_id]
         block = _build_segment_block(
@@ -335,7 +336,17 @@ async def run_daily_summary_pipeline(
             )
             stage_usages.extend(_usage_rows("segment_topics", result.usages))
             diagnostics["structured_output_retries"] += result.corrective_retries
-            all_cards.extend(result.value.topics)
+            segment_ids = {message.telegram_message_id for message in segment_full_messages}
+            for card in result.value.topics:
+                index = len(all_cards)
+                all_cards.append(card)
+                if card.start_message_id not in segment_ids or card.end_message_id not in segment_ids:
+                    continue
+                start = message_by_id[card.start_message_id].sent_at
+                end = message_by_id[card.end_message_id].sent_at
+                if card.start_message_id <= card.end_message_id and window_from <= start <= end < window_to:
+                    verified_ranges[index] = TopicCardRange(start.astimezone(window_from.tzinfo),
+                                                            end.astimezone(window_from.tzinfo))
         except LlmClientError as exc:
             stage_usages.extend(_usage_rows("segment_topics", exc.usages))
             diagnostics["structured_output_retries"] += exc.corrective_retries
@@ -407,22 +418,20 @@ async def run_daily_summary_pipeline(
         source_cards = [all_cards[i] for i in theme.source_card_indexes if 0 <= i < len(all_cards)]
         if not source_cards:
             continue
-        ranges = [
-            TopicCardRange(
-                start_at=message_by_id[c.start_message_id].sent_at,
-                end_at=message_by_id.get(c.end_message_id, message_by_id[c.start_message_id]).sent_at,
-            )
-            for c in source_cards
-            if c.start_message_id in message_by_id
-        ]
-        episode_count = compute_episode_count(ranges, gap_minutes=_EPISODE_GAP_MINUTES) if ranges else 1
-        anchor_message_id = source_cards[0].start_message_id
+        ranges = [verified_ranges[i] for i in theme.source_card_indexes if i in verified_ranges]
+        complete = len(ranges) == len(theme.source_card_indexes)
+        episodes = episode_intervals(ranges, gap_minutes=_EPISODE_GAP_MINUTES) if complete else []
+        anchor_message_id = min((c.start_message_id for c in source_cards if c.start_message_id in message_by_id),
+                                default=None)
         final_themes.append(
             {
                 "title": theme.title,
                 "blurb": theme.blurb,
                 "importance": theme.importance,
-                "episode_count": episode_count,
+                "episode_count": len(episodes) or None,
+                "theme_id": len(final_themes),
+                "source_ranges": [[c.start_message_id, c.end_message_id] for c in source_cards],
+                "intervals": [{"start": r.start_at.isoformat(), "end": r.end_at.isoformat()} for r in episodes],
                 "anchor_message_id": anchor_message_id,
             }
         )
@@ -576,7 +585,19 @@ async def _run_analyst_stage(
                 # not as "drop every theme" -- the analyst stage only ever narrows or
                 # enriches what came out of merge, it never gets to erase it entirely.
                 if isinstance(parsed, list) and parsed:
-                    return parsed, diag
+                    originals = {theme.get("theme_id"): theme for theme in themes}
+                    refined = []
+                    seen = set()
+                    for item in parsed:
+                        key = item.get("theme_id") if isinstance(item, dict) else None
+                        if type(key) is not int or key not in originals or key in seen:
+                            break
+                        if not all(isinstance(item.get(field), str) for field in ("title", "blurb")):
+                            break
+                        seen.add(key)
+                        refined.append({**originals[key], "title": item["title"], "blurb": item["blurb"]})
+                    else:
+                        return refined, diag
                 diag["fallback_used"] = True
                 return themes, diag
             diag["tool_calls"] += len(tool_calls)

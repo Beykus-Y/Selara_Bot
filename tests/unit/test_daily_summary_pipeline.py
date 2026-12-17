@@ -197,6 +197,7 @@ async def test_pipeline_happy_path_produces_writer_text_and_cost() -> None:
     assert "бета" in result.generated_text.lower()
     assert "<i>" in result.generated_text  # disclaimer is italicized
     assert result.topics_json["themes"][0]["title"] == "Сериал"
+    assert result.topics_json["themes"][0]["intervals"] == [{"start": messages[0].sent_at.isoformat(), "end": messages[1].sent_at.isoformat()}]
     assert result.topics_json["themes"][0]["episode_count"] == 1
     # segment_topics + merge + analyst (1 tool-loop round, no tool calls) + writer
     stages = [u.stage for u in result.stage_usages]
