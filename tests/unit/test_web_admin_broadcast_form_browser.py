@@ -245,10 +245,11 @@ async def test_server_admin_broadcast_preview_is_live_and_sanitized() -> None:
             assert "👎 — Не согласен" in await reaction_preview.inner_text()
 
             await form.locator('input[name="media_mode"][value="photo"]').check()
-            await form.locator("[data-broadcast-photo-input]").set_input_files(
-                files=[{"name": "notice.png", "mimeType": "image/png", "buffer": b"preview-image"}]
-            )
-            assert await preview.locator("[data-broadcast-preview-photo]").is_visible()
+            await form.locator("[data-broadcast-photo-input]").set_input_files(SAMPLE_PHOTO)
+            photo = preview.locator("[data-broadcast-preview-photo]")
+            await expect(photo).to_be_visible()
+            await photo.evaluate("(image) => image.decode()")
+            assert await photo.evaluate("(image) => image.naturalWidth > 0")
             assert await preview.locator("[data-broadcast-preview-mode]").inner_text() == "Фото с подписью"
         finally:
             await browser.close()
