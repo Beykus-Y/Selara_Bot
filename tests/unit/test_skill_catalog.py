@@ -70,3 +70,10 @@ async def test_group_read_skill_still_serves_only_the_artifacts_skill():
     other = await read_skill(ToolCall("read_skill", {"name": "web-search"}, "2"), artifact_context=context)
     assert ok.success and "artifacts" in context.loaded_skills
     assert not other.success
+
+
+async def test_group_skill_rejects_malformed_name():
+    from selara.infrastructure.llm.artifact_tools import read_skill
+    from selara.infrastructure.llm.tools import ToolCall
+    result = await read_skill(ToolCall("read_skill", {"name": []}, "bad"))
+    assert not result.success

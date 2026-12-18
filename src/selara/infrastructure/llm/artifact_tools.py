@@ -20,7 +20,6 @@ from selara.infrastructure.llm.skill_catalog import load_catalog
 from selara.infrastructure.llm.tools import ToolCall, ToolResult, _err, _ok, register_tool
 from selara.presentation.llm_formatting import html_to_plain_text, render_llm_html, split_telegram_html
 
-SKILL_VERSION = 5  # the artifacts skill file version (skills/artifacts/SKILL.md)
 SKILLS = {"artifacts": "Инфографика, таблицы, графики и схемы как фото в Telegram, дополняющие текст."}
 
 
@@ -59,7 +58,7 @@ async def read_skill(call: ToolCall, *, artifact_context: ArtifactRequestContext
     name = call.arguments.get("name")
     skill = load_catalog().get(name)
     # Groups only know the skills listed in SKILLS; the wider catalog is offered by the Personal tool set itself.
-    if name not in SKILLS or skill is None or artifact_context is None:
+    if skill is None or skill.name not in SKILLS or artifact_context is None:
         return _err(call.call_id, call.name, "Навык недоступен.")
     artifact_context.loaded_skills.add(name)
     return _ok(call.call_id, call.name, {"name": name, "version": skill.version, "content": skill.body}, "Навык прочитан")
@@ -67,7 +66,7 @@ async def read_skill(call: ToolCall, *, artifact_context: ArtifactRequestContext
 
 @register_tool("create_artifact", _schema(
     "Создать статический артефакт и получить ID после проверок, без отправки. Сначала read_skill(name=artifacts).",
-    {"title": {"type": "string", "maxLength": 200},
+    {"title": {"type": "string", "minLength": 1, "maxLength": 200},
      "pages": {"type": "array", "minItems": 1, "maxItems": 3, "items": {"type": "string"},
                "description": 'Массив HTML-строк: ["<h1>Топ</h1><p>Данные</p>"]. Не строка и не объекты. Требования в навыке artifacts.'},
      "css": {"type": "string", "maxLength": 12000},
@@ -92,11 +91,18 @@ async def create_artifact(call: ToolCall, *, artifact_context: ArtifactRequestCo
             raise ValueError("Пояснение должно быть строкой до 12000 символов.")
         reject_copied_prose(pages, accompanying)
         ctx.create_attempts += 1
-        async with httpx.AsyncClient(timeout=25, follow_redirects=False, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(55, connect=5), follow_redirects=False, trust_env=False) as client:
             response = await client.post(ctx.renderer_url.rstrip("/") + "/render", json={"pages": pages, "css": css})
         if response.status_code != 200:
-            detail = response.json().get("detail", "Рендер недоступен") if response.status_code == 422 else "Сервис рендера недоступен."
-            raise ValueError(str(detail)[:700])
+            detail = None
+            if response.status_code in {413, 422, 503, 504}:
+                try:
+                    body = response.json()
+                    detail = body.get("detail") if isinstance(body, dict) else None
+                except ValueError:
+                    pass
+            raise ValueError(detail if isinstance(detail, str) and detail.strip()
+                             else f"Сервис рендера вернул HTTP {response.status_code}.")
         if len(response.content) > 8_100_000:
             raise ValueError("Слишком большой результат рендера.")
         result = response.json()
@@ -115,13 +121,20 @@ async def create_artifact(call: ToolCall, *, artifact_context: ArtifactRequestCo
                 image.verify()
             dimensions.append({"width": width, "height": height, "bytes": len(png)})
         row = await ctx.repository.create(chat_id=ctx.chat_id, thread_id=ctx.thread_id, creator_id=ctx.creator_id,
-            title=title.strip(), pages=images, source={"pages": pages, "css": css, "skill_version": SKILL_VERSION,
+            title=title.strip(), pages=images, source={"pages": pages, "css": css, "skill_version": load_catalog().get("artifacts").version,
                 "summary_run_id": ctx.summary_run_id, "web_tainted": ctx.web_tainted})
         await ctx.repository.session.commit()
     except (ValueError, KeyError, TypeError, httpx.HTTPError) as exc:
-        return _err(call.call_id, call.name, str(exc)[:700] +
-            f" Исправь причину в текущем запросе. Осталось проверок: {6 - ctx.validation_attempts}; отрисовок: {3 - ctx.create_attempts}. "
-            "При сложной композиции используй простую HTML-таблицу и полосы div вместо SVG; не выдумывай данные.")
+        if isinstance(exc, httpx.TimeoutException):
+            reason = "Истекло время ожидания ответа от рендерера."
+        elif isinstance(exc, httpx.RequestError):
+            reason = "Не удалось связаться с сервисом рендера."
+        else:
+            reason = str(exc)[:700] or "Рендерер вернул некорректный результат."
+        return _err(call.call_id, call.name, (
+            f"{reason} Исправь причину в текущем запросе. Осталось проверок: {6 - ctx.validation_attempts}; "
+            f"отрисовок: {3 - ctx.create_attempts}."
+        ))
     ctx.created_artifacts.append(row.id)
     return _ok(call.call_id, call.name, {"artifact_id": row.id, "title": title.strip(), "dimensions": dimensions,
         "checks": "passed", "sent": False, "expires_in_days": 7}, "Артефакт создан")
