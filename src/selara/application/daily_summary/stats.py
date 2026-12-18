@@ -10,7 +10,7 @@ class TopicCardRange:
     end_at: datetime
 
 
-def compute_episode_count(cards: list[TopicCardRange], *, gap_minutes: int) -> int:
+def episode_intervals(cards: list[TopicCardRange], *, gap_minutes: int) -> list[TopicCardRange]:
     """Count real, time-separated episodes among the cards a merged theme absorbed.
 
     This runs AFTER LLM #2 (merge), on the set of original per-segment cards that
@@ -24,18 +24,20 @@ def compute_episode_count(cards: list[TopicCardRange], *, gap_minutes: int) -> i
     gap threshold between two cards counts as a new episode.
     """
     if not cards:
-        return 0
+        return []
 
     ordered = sorted(cards, key=lambda card: card.start_at)
     gap = timedelta(minutes=gap_minutes)
 
-    episodes = 1
-    current_end = ordered[0].end_at
+    intervals = [ordered[0]]
     for card in ordered[1:]:
-        if card.start_at <= current_end + gap:
-            current_end = max(current_end, card.end_at)
+        previous = intervals[-1]
+        if card.start_at <= previous.end_at + gap:
+            intervals[-1] = TopicCardRange(previous.start_at, max(previous.end_at, card.end_at))
         else:
-            episodes += 1
-            current_end = card.end_at
+            intervals.append(card)
+    return intervals
 
-    return episodes
+
+def compute_episode_count(cards: list[TopicCardRange], *, gap_minutes: int) -> int:
+    return len(episode_intervals(cards, gap_minutes=gap_minutes))

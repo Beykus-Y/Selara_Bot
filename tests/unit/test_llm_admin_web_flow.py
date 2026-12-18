@@ -470,3 +470,41 @@ async def test_tools_kwarg_matches_real_llm_client_signature():
         )
         # The exact kwargs the handler sent must be bindable to the REAL client.
         signature.bind(instance, *recorded.args, **recorded.kwargs)
+
+
+async def test_artifact_can_repair_then_send_after_last_general_tool_round():
+    from selara.infrastructure.llm.tools import _ok
+
+    def turn(call_id, name, args):
+        return _tool_calls_response([_tool_call(call_id, name, args)])
+
+    message = _admin_message("?? Придумай и отправь иллюстрацию")
+    llm_client = _llm_client([
+        _tool_calls_response([_tool_call("skill", "read_skill", {"name": "artifacts"}),
+                              _tool_call("time", "get_current_time", {})]),
+        turn("time2", "get_current_time", {}),
+        turn("bad", "create_artifact", {"pages": ["<p>А</p>"]}),
+        turn("good", "create_artifact", {"title": "Схема", "pages": ["<p>А</p>"]}),
+        turn("send", "send_artifact", {"artifact_id": "id", "caption": "Готово"}),
+    ])
+    original = llm_admin_module.execute_tool
+
+    async def execute(call, **kwargs):
+        ctx = kwargs["artifact_context"]
+        if call.call_id == "good":
+            ctx.created_artifacts.append("id")
+            return _ok(call.call_id, call.name, {"artifact_id": "id"}, "Создано")
+        if call.call_id == "send":
+            ctx.sent_artifacts.append("id")
+            return _ok(call.call_id, call.name, {"sent": True}, "Отправлено")
+        return await original(call, **kwargs)
+
+    with _patched_handler_env() as env, patch.object(llm_admin_module, "execute_tool", side_effect=execute):
+        await llm_admin_context_handler(message, AsyncMock(), MagicMock(), _chat_settings(), llm_client,
+                                       AsyncMock(), _settings(), object())
+    rounds = llm_client.chat_with_tools.await_args_list
+    assert len(rounds) == 5
+    assert {t["function"]["name"] for t in rounds[3].kwargs["tools"]} == {"create_artifact"}
+    assert {t["function"]["name"] for t in rounds[4].kwargs["tools"]} == {"send_artifact"}
+    history = env.save_interaction.await_args.kwargs["tool_messages"]
+    assert len(next(m["content"] for m in history if m["tool_call_id"] == "skill")) < 250

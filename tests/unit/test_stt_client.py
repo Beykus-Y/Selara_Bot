@@ -183,3 +183,17 @@ class SimpleNamespaceLike:
     def __init__(self, *, text: str, language: str) -> None:
         self.text = text
         self.language = language
+
+
+@pytest.mark.asyncio
+async def test_provider_quota_is_sanitized_and_suppresses_followup_upload():
+    client = SttClient(_config())
+    response = httpx.Response(429, request=httpx.Request("POST", "https://example.test"),
+                              headers={"retry-after": "120"}, json={"error": {"message": "org-private"}})
+    upload = AsyncMock(side_effect=APIStatusError("quota", response=response, body=None))
+    client._client.audio.transcriptions.create = upload
+    for _ in range(2):
+        with pytest.raises(SttClientError, match="лимит") as error:
+            await client.transcribe_with_retry(b"audio")
+        assert "org-private" not in str(error.value)
+    upload.assert_awaited_once()

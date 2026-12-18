@@ -466,8 +466,22 @@ async def _run_admin_turn(
         # 4 model turns without a group subscription, 8 with one; the last turn offers no tools and says so.
         has_ai = await chat_has_selara_ai(session_factory, chat_id=message.chat.id, settings=settings)
         total_rounds = group_tool_rounds(settings, has_subscription=has_ai)
-        for _round in range(total_rounds):
-            is_last_round = _round == total_rounds - 1
+        general_tools = available_tools
+        # Reserve at most three artifact-only turns for repair and delivery. A normal
+        # conversation keeps its original limit, including its final text-only turn.
+        for _round in range(total_rounds + 3):
+            is_last_round = _round >= total_rounds - 1
+            if is_last_round and artifacts_skill_read and not web_withdrawal and _round < total_rounds + 2:
+                if artifact_context.created_artifacts:
+                    next_tool = "send_artifact"
+                elif artifact_context.validation_attempts < 6 and artifact_context.create_attempts < 3:
+                    next_tool = "create_artifact"
+                else:
+                    next_tool = None
+                available_tools = [t for t in general_tools if t["function"]["name"] == next_tool]
+                # Always intersect with the originally available set. The transition
+                # from create to send uses that same authorized set on the next turn.
+                is_last_round = not available_tools
             if is_last_round:
                 messages.append({"role": "user", "content": LAST_ROUND_NOTICE})
             # Allowlist snapshot for THIS round: every tool call in the batch
@@ -529,7 +543,7 @@ async def _run_admin_turn(
             response = response.value if isinstance(response, LlmCallResult) else response
             if not response or not response.choices:
                 log.warning("llm_admin: empty choices after %d tools", len(tool_results))
-                if empty_completions < 2:
+                if empty_completions < 2 and not is_last_round:
                     empty_completions += 1
                     messages.append(_empty_answer_recovery())
                     continue
@@ -551,7 +565,7 @@ async def _run_admin_turn(
                 log.warning("llm_admin: empty completion finish_reason=%s after %d tools; created=%d sent=%d",
                     choice.finish_reason, len(tool_results), len(artifact_context.created_artifacts),
                     len(artifact_context.sent_artifacts))
-                if empty_completions < 2:
+                if empty_completions < 2 and not is_last_round:
                     empty_completions += 1
                     # Do not send a null assistant message back to strict providers.
                     messages.append(_empty_answer_recovery())
@@ -637,7 +651,12 @@ async def _run_admin_turn(
                     "content": result.result_text,
                 }
                 messages.append(tool_msg)
-                tool_messages.append(tool_msg)
+                if call.name == "read_skill" and result.success:
+                    # Keep the full instructions in the current turn, not in durable tool history.
+                    tool_messages.append({**tool_msg, "content": json.dumps({"skill": call.arguments.get("name"),
+                                                                            "loaded": True})})
+                else:
+                    tool_messages.append(tool_msg)
                 if call.name in WEB_TOOL_NAMES:
                     # Deterministic research boundary: untrusted web content is
                     # now in the model context. EVERY tool is withdrawn from
@@ -657,7 +676,7 @@ async def _run_admin_turn(
                     break
             if web_withdrawal:
                 available_tools = restrict_tools_after_web(available_tools, web_context)
-            if artifact_context.sent_artifacts and result.success and call.name == "send_artifact":
+            if artifact_context.sent_artifacts and result.success and result.name == "send_artifact":
                 break
         else:
             final_answer = _verified_fallback(tool_results)
